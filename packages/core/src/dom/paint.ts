@@ -9,19 +9,20 @@
  * so covering every possible view up front (avatarExtent, kept as the upper
  * bound) would cost about three times as much.
  *
- * The canvas sits in a wrapper at the host's content box, as the scene does,
- * overhangs it by the avatar's reach and ignores the pointer.
- *
- * A fluffy avatar is painted the same way, except that its body and eyes come as one image from
- * the fluffy renderer (see fluffy/renderer.ts) in place of the slices and eye marks.
+ * For live avatars (`paintLiveCanvas`), when a frame has no ribbons or state
+ * marks, 2D root motion (hop, roll, squash) is applied as a CSS transform on
+ * the canvas wrapper rather than re-rasterizing the bitmap; the canvas only
+ * repaints when the 3D view, eyes, color, material or size changes past a
+ * sub-pixel threshold. Direct `paintCanvas` calls (e.g. stills and PNG export)
+ * always bake `frame.root` into the bitmap.
  */
-import { avatarExtent, preparedVolume } from '../render.ts';
-import type { AvatarFrame, EyeGloss, EyeMark, EyeSpotlight, FramePath, FrameShape, Matrix, SurfacePiece } from '../render.ts';
+import { avatarExtent, preparedVolume, ribbonPointsOf } from '../render.ts';
+import type { AvatarFrame, EyeGloss, EyeMark, EyeSpotlight, FramePath, FrameShape, LiveTransform, Matrix, SurfaceEye, SurfacePiece, ViewBasis } from '../render.ts';
 import type { AvatarDefinition } from '../types.ts';
 import type { Volume } from '../volume.ts';
 import { eyeBox, paintEye } from './eye.ts';
 import { paintMark } from './materials/marks.ts';
-import { canvasMaterialOf, type AvatarMaterial } from './materials/material.ts';
+import { canvasMaterialOf, type AvatarMaterial, type CanvasMaterial } from './materials/material.ts';
 
 /** A square in viewBox units. */
 export interface Square {
@@ -80,7 +81,7 @@ interface Section {
   round: boolean;
 }
 
-const MAX_SECTIONS = 4096;
+const MAX_SECTIONS = 1024;
 const sections = new Map<string, Section>();
 
 let supported: boolean | undefined;
@@ -93,13 +94,15 @@ export function canvasSupported(): boolean {
   return supported;
 }
 
+const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
+
 /**
- * Each shape's matrix with the frame's root motion applied, and the bounds of everything the frame
- * paints, in viewBox units. Pure.
+ * Each shape's matrix with `root` applied, and the bounds of everything the frame paints, in
+ * viewBox units. Pure.
  */
-export function framePlacement(frame: AvatarFrame): { matrices: Matrix[]; bounds: Bounds } {
+function placementWith(frame: AvatarFrame, root: Matrix): { matrices: Matrix[]; bounds: Bounds } {
   const boxes = new Map(frame.paths.map((p) => [p.id, p.box]));
-  const [ra, rb, rc, rd, re, rf] = frame.root;
+  const [ra, rb, rc, rd, re, rf] = root;
   const bounds: Bounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
   const add = (m: Matrix, x: number, y: number) => {
     const X = m[0] * x + m[2] * y + m[4], Y = m[1] * x + m[3] * y + m[5];
@@ -152,9 +155,113 @@ function glossyEye(ctx: CanvasRenderingContext2D, mark: EyeMark, gloss: EyeGloss
   spot(ctx, gloss.spark, '#fff');
 }
 
+/**
+ * Each shape's matrix with the frame's root motion applied, and the bounds of everything the frame
+ * paints, in viewBox units. Pure.
+ */
+export function framePlacement(frame: AvatarFrame): { matrices: Matrix[]; bounds: Bounds } {
+  return placementWith(frame, frame.root);
+}
+
+/** Max CSS-pixel surface shift below which the retained canvas bitmap is reused (2D root motion still runs via CSS transform). */
+const VIEW_EPS_CSS_PX = 0.6;
+/** Defer minor idle material coat refreshes past this per-frame budget so multiple WebGL avatars stagger smoothly. */
+const COAT_STAGGER_PX = 2.5;
+const MAX_IDLE_COATS_PER_FRAME = 2;
+let coatFrameTime = -1;
+let coatFrameCount = 0;
+const deferredCoats = new Set<CanvasSurface>();
+const coatPriority = new Set<CanvasSurface>();
+let materialEpoch = 0;
+
+/** Current material epoch, incremented on WebGL context restore so stills and cached bitmaps refresh. */
+export function currentMaterialEpoch(): number {
+  return materialEpoch;
+}
+
+/** Invalidate retained material bitmaps (e.g. after a WebGL2 context is restored). */
+export function invalidateMaterialCache() {
+  materialEpoch++;
+}
+
+/** Cancel any pending coat-stagger reservation when a surface pauses (e.g. offscreen or still). */
+export function cancelDeferredCoat(surface: CanvasSurface) {
+  deferredCoats.delete(surface);
+  coatPriority.delete(surface);
+}
+
+/** Drop a surface from any pending stagger queue and release its GPU bitmap when unmounted. */
+export function releaseCanvas(surface: CanvasSurface) {
+  cancelDeferredCoat(surface);
+  surface.painted = null;
+  surface.canvas.width = 0;
+  surface.canvas.height = 0;
+}
+
+interface PaintedState {
+  material: CanvasMaterial | null;
+  epoch: number;
+  fill: string;
+  ink: string;
+  layout: string;
+  bodyScale: number;
+  eyesKey: string;
+  view: ViewBasis;
+  rx: number;
+  ry: number;
+  rz: number;
+}
+
+/** Exact upper bound on screen-space displacement (viewBox units) of a box (±rx, ±ry, ±rz) between two views. */
+function viewShift(a: ViewBasis, b: ViewBasis, rx: number, ry: number, rz: number): number {
+  const dx = rx * Math.abs(a.cY - b.cY) + rz * Math.abs(a.sY - b.sY);
+  const dy =
+    ry * Math.abs(a.cP - b.cP) +
+    rx * Math.abs(a.sY * a.sP - b.sY * b.sP) +
+    rz * Math.abs(a.cY * a.sP - b.cY * b.sP);
+  return Math.hypot(dx, dy);
+}
+
+function eyeMarkKey(m: EyeMark): string {
+  if (m.shape === 'pill') return `p:${Math.round(m.width * 20)},${Math.round(m.height * 20)},${Math.round(m.radius * 20)},${Math.round(m.radiusY * 20)}`;
+  if (m.shape === 'arc') return `a:${Math.round(m.strokeWidth * 20)}:${m.d}`;
+  return `d:${m.d}`;
+}
+
+export function eyesCacheKey(eyes: SurfaceEye[]): string {
+  let key = '';
+  for (let i = 0; i < eyes.length; i++) {
+    const e = eyes[i];
+    if (i > 0) key += '|';
+    key += `${Math.round(e.dx * 20)},${Math.round(e.dy * 20)},${eyeMarkKey(e.mark)}`;
+  }
+  return key;
+}
+
+const r4 = (n: number) => Math.round(n * 10000) / 10000;
+const r2 = (n: number) => Math.round(n * 100) / 100;
+
+function rootCss(root: Matrix, size: number): string {
+  const [a, b, c, d, e, f] = root;
+  if (a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0) return '';
+  const k = size / 100;
+  return `matrix(${r4(a)},${r4(b)},${r4(c)},${r4(d)},${r2(e * k)},${r2(f * k)})`;
+}
+
+function setCanvasTransform(surface: CanvasSurface, next: string) {
+  if (surface.transform === next) return;
+  if (next && !surface.promoted) {
+    surface.canvas.style.willChange = 'transform';
+    surface.promoted = true;
+  }
+  surface.transform = next;
+  surface.canvas.style.transform = next;
+}
+
 /** A mounted canvas and the square and size its bitmap was last laid out at. */
 export interface CanvasSurface {
   key: string;
+  wrap: HTMLDivElement;
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D | null;
   /** The avatar's volume, for a material's coat: built when first asked for. Null at depth 0, which has no surface to coat. */
@@ -166,6 +273,10 @@ export interface CanvasSurface {
   layout: string;
   left: number;
   top: number;
+  transform: string;
+  promoted: boolean;
+  /** Last model-space bitmap painted on `canvas` when root motion is delegated to `wrap.style.transform`. */
+  painted: PaintedState | null;
 }
 
 export function mountCanvas(el: HTMLElement, key: string, definition: AvatarDefinition, depth: number | undefined): CanvasSurface {
@@ -180,32 +291,47 @@ export function mountCanvas(el: HTMLElement, key: string, definition: AvatarDefi
   el.replaceChildren(wrap);
   let volume: Volume | undefined;
   return {
-    key, canvas, ctx: canvas.getContext('2d'), cap, fit: null, layout: '', left: 0, top: 0, pieces: new Map(),
+    key, wrap, canvas, ctx: canvas.getContext('2d'), cap, fit: null, layout: '', left: 0, top: 0, transform: '', promoted: false, pieces: new Map(),
     volume: depth === 0 ? null : () => (volume ??= preparedVolume(definition, depth).vol),
+    painted: null,
   };
 }
 
 /** The marks of `thinking` and `blocked`, which a frame lists as slices in place of the body. */
 const isMark = (shape: FrameShape) => shape.key.startsWith('mark-');
 
-/**
- * Paint one frame `size` CSS pixels wide. `fill` and `ink` override the frame's colors with any
- * canvas color. A material falls back to flat where it cannot be drawn.
- */
-export function paintCanvas(surface: CanvasSurface, frame: AvatarFrame, size: number, fill = frame.color, ink = frame.ink, material: AvatarMaterial = 'flat') {
+function paintFrame(
+  surface: CanvasSurface,
+  frame: AvatarFrame,
+  size: number,
+  fill: string,
+  ink: string,
+  material: AvatarMaterial,
+  delegateRoot: boolean,
+  eyesKey: string,
+) {
   const { canvas, ctx } = surface;
   if (!ctx || size <= 0) return;
+  cancelDeferredCoat(surface);
   const dpr = window.devicePixelRatio || 1;
   const scale = (size / 100) * dpr;
   const layout = `${size}|${dpr}`;
+  const finish = canvasMaterialOf(material);
+  const { view, scale: bodyScale, eyes } = frame.surface;
+
+  if (!delegateRoot) {
+    surface.painted = null;
+    setCanvasTransform(surface, '');
+  }
+
   if (sections.size > MAX_SECTIONS) sections.clear();
   for (const { id, d, evenOdd, box, round } of frame.paths) {
     // A mark's part may come with another outline under its id (a host's mark is its own code): then it is made anew.
     const known = sections.get(id);
     if (!known || known.d !== d || known.round !== (round === true)) sections.set(id, { d, box, path: new Path2D(d), rule: evenOdd ? 'evenodd' : 'nonzero', round: round === true });
   }
-  const { matrices, bounds } = framePlacement(frame);
-  const finish = canvasMaterialOf(material);
+  const paintRoot = delegateRoot ? IDENTITY : frame.root;
+  const { matrices, bounds } = placementWith(frame, paintRoot);
   const volume = finish ? surface.volume : null;
   if (finish) {
     const margin = finish.margin ?? 0;
@@ -219,20 +345,23 @@ export function paintCanvas(surface: CanvasSurface, frame: AvatarFrame, size: nu
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
   } else {
-    // Whole device pixels, so the bitmap is never resampled. Setting the width also clears it.
+    // Whole device pixels to align the canvas box with the pixel grid. Setting width also clears it.
     surface.layout = layout;
     surface.fit = fit;
     surface.left = Math.floor(fit.x * scale);
     surface.top = Math.floor(fit.y * scale);
     const bitmap = Math.ceil(fit.size * scale) + 1;
     canvas.width = canvas.height = bitmap;
-    canvas.style.left = `${surface.left / dpr}px`;
-    canvas.style.top = `${surface.top / dpr}px`;
+    const leftPx = surface.left / dpr;
+    const topPx = surface.top / dpr;
+    canvas.style.left = `${leftPx}px`;
+    canvas.style.top = `${topPx}px`;
     canvas.style.width = canvas.style.height = `${bitmap / dpr}px`;
+    // Anchor CSS root transforms at the viewBox (0, 0) origin without promoting `wrap` as a second layer.
+    canvas.style.transformOrigin = `${-leftPx}px ${-topPx}px`;
   }
 
   // The whole body and its eyes as one image, unless it has shrunk away into a mark.
-  const { view, scale: bodyScale, eyes } = frame.surface;
   // A rigged character is coated piece by piece, each where its joints have turned it.
   const pieces = finish && volume && bodyScale > 0.001 ? frame.surface.pieces : undefined;
   const coat = finish && volume && bodyScale > 0.001 && !pieces
@@ -244,7 +373,7 @@ export function paintCanvas(surface: CanvasSurface, frame: AvatarFrame, size: nu
   const paintPieces = (): boolean => {
     if (!finish || !volume || !pieces) return false;
     const whole = volume();
-    const [a, b, c, d, e, f] = frame.root;
+    const [a, b, c, d, e, f] = paintRoot;
     const partOf = (piece: SurfacePiece): Volume => {
       const key = piece.parts.join();
       let part = surface.pieces.get(key);
@@ -316,7 +445,7 @@ export function paintCanvas(surface: CanvasSurface, frame: AvatarFrame, size: nu
       } else if (!coatPainted) {
         // The body's slices follow one another: the coat takes the place of the first, under the root's motion.
         coatPainted = true;
-        const [a, b, c, d, e, f] = frame.root;
+        const [a, b, c, d, e, f] = paintRoot;
         ctx.setTransform(scale * a, scale * b, scale * c, scale * d, scale * e - surface.left, scale * f - surface.top);
         const radius = coat.radius * bodyScale;
         ctx.drawImage(coat.canvas, coat.x, coat.y, coat.size, coat.size, coat.cx - radius, coat.cy - radius, 2 * radius, 2 * radius);
@@ -329,9 +458,26 @@ export function paintCanvas(surface: CanvasSurface, frame: AvatarFrame, size: nu
     } else {
       const g = shape.gradient;
       const paint = ctx.createLinearGradient(g.x1, g.y1, g.x2, g.y2);
-      g.stops.forEach((c, i) => paint.addColorStop(i / (g.stops.length - 1), c));
+      const stops = g.stops;
+      if (stops.length === 3) {
+        paint.addColorStop(0, stops[0]);
+        paint.addColorStop(0.5, stops[1]);
+        paint.addColorStop(1, stops[2]);
+      } else {
+        for (let idx = 0; idx < stops.length; idx++) paint.addColorStop(idx / (stops.length - 1), stops[idx]);
+      }
       ctx.fillStyle = paint;
-      ctx.fill(new Path2D(shape.d));
+      // Live frames supply numeric ribbon vertices via ribbonPointsOf; avatarFrame supplies SVG `d`.
+      const pts = ribbonPointsOf(shape);
+      if (pts && pts.length > 0) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k][0], pts[k][1]);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.fill(new Path2D(shape.d));
+      }
       ctx.fillStyle = current = fill;
     }
   };
@@ -339,77 +485,177 @@ export function paintCanvas(surface: CanvasSurface, frame: AvatarFrame, size: nu
   const lit = !coat && !pieces && (!!frame.light || !!frame.grain);
   if (!lit && !frame.shadow) {
     for (let i = 0; i < frame.shapes.length; i++) paintShape(i);
-    return;
-  }
+  } else {
+    // Lit, grained or shadowed: the body goes first, so light and grain can fall on it alone. What is
+    // behind it (ribbons, then the shadow) is slipped underneath after, and the rest goes on top.
+    const isBody = (i: number) => {
+      const shape = frame.shapes[i];
+      return shape.kind === 'eye' || (shape.kind === 'slice' && !shape.key.startsWith('mark-'));
+    };
+    for (let i = 0; i < frame.shapes.length; i++) if (isBody(i)) paintShape(i);
+    if (lit) paintSurface();
+    ctx.globalCompositeOperation = 'destination-over';
+    for (let i = frame.shapes.length - 1; i >= 0; i--) {
+      const shape = frame.shapes[i];
+      if (shape.kind === 'ribbon' && !shape.front) paintShape(i);
+    }
+    if (frame.shadow) {
+      // A unit circle fading outward, squashed to the shadow's ellipse.
+      const { cx, cy, rx, ry, opacity } = frame.shadow;
+      ctx.setTransform(scale * rx, 0, 0, scale * ry, scale * cx - surface.left, scale * cy - surface.top);
+      const soft = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+      soft.addColorStop(0, `rgba(0,0,0,${opacity})`);
+      soft.addColorStop(0.6, `rgba(0,0,0,${opacity * 0.45})`);
+      soft.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = soft;
+      ctx.fillRect(-1, -1, 2, 2);
+    }
 
-  // Lit, grained or shadowed: the body goes first, so light and grain can fall on it alone. What is
-  // behind it (ribbons, then the shadow) is slipped underneath after, and the rest goes on top.
-  const isBody = (i: number) => {
-    const shape = frame.shapes[i];
-    return shape.kind === 'eye' || (shape.kind === 'slice' && !shape.key.startsWith('mark-'));
-  };
-  for (let i = 0; i < frame.shapes.length; i++) if (isBody(i)) paintShape(i);
-  if (lit) paintSurface();
-  ctx.globalCompositeOperation = 'destination-over';
-  for (let i = frame.shapes.length - 1; i >= 0; i--) {
-    const shape = frame.shapes[i];
-    if (shape.kind === 'ribbon' && !shape.front) paintShape(i);
-  }
-  if (frame.shadow) {
-    // A unit circle fading outward, squashed to the shadow's ellipse.
-    const { cx, cy, rx, ry, opacity } = frame.shadow;
-    ctx.setTransform(scale * rx, 0, 0, scale * ry, scale * cx - surface.left, scale * cy - surface.top);
-    const soft = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-    soft.addColorStop(0, `rgba(0,0,0,${opacity})`);
-    soft.addColorStop(0.6, `rgba(0,0,0,${opacity * 0.45})`);
-    soft.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = soft;
-    ctx.fillRect(-1, -1, 2, 2);
-  }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = current = fill;
+    for (let i = 0; i < frame.shapes.length; i++) {
+      const shape = frame.shapes[i];
+      if (!isBody(i) && !(shape.kind === 'ribbon' && !shape.front)) paintShape(i);
+    }
 
-  ctx.globalCompositeOperation = 'source-over';
-  ctx.fillStyle = current = fill;
-  for (let i = 0; i < frame.shapes.length; i++) {
-    const shape = frame.shapes[i];
-    if (!isBody(i) && !(shape.kind === 'ribbon' && !shape.front)) paintShape(i);
-  }
-
-  function paintSurface() {
-    // Grain and light go only over what was painted.
-    if (!ctx) return;
-    ctx.globalCompositeOperation = 'source-atop';
-  if (frame.grain) {
-    const speckle = grainPattern(ctx);
-    if (speckle) {
-      const [a, b, c, d, e, f] = frame.root;
-      // In the body's own space, so the speckles hop and lean with it.
-      ctx.setTransform(scale * a, scale * b, scale * c, scale * d, scale * e - surface.left, scale * f - surface.top);
-      ctx.globalAlpha = frame.grain;
-      ctx.fillStyle = speckle;
-      ctx.fillRect(-100, -100, 300, 300);
-      ctx.globalAlpha = 1;
-      // The eyes are ink, not stone: over the speckles again.
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.fillStyle = ink;
-      for (let i = 0; i < frame.shapes.length; i++) {
-        const shape = frame.shapes[i], m = matrices[i];
-        if (shape.kind !== 'eye') continue;
-        ctx.setTransform(scale * m[0], scale * m[1], scale * m[2], scale * m[3], scale * m[4] - surface.left, scale * m[5] - surface.top);
-        glossyEye(ctx, shape.mark, shape.gloss, ink, false);
-      }
+    function paintSurface() {
+      // Grain and light go only over what was painted.
+      if (!ctx) return;
       ctx.globalCompositeOperation = 'source-atop';
+      if (frame.grain) {
+        const speckle = grainPattern(ctx);
+        if (speckle) {
+          const [a, b, c, d, e, f] = paintRoot;
+          // In the body's own space, so the speckles hop and lean with it.
+          ctx.setTransform(scale * a, scale * b, scale * c, scale * d, scale * e - surface.left, scale * f - surface.top);
+          ctx.globalAlpha = frame.grain;
+          ctx.fillStyle = speckle;
+          ctx.fillRect(-100, -100, 300, 300);
+          ctx.globalAlpha = 1;
+          // The eyes are ink, not stone: over the speckles again.
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.fillStyle = ink;
+          for (let i = 0; i < frame.shapes.length; i++) {
+            const shape = frame.shapes[i], m = matrices[i];
+            if (shape.kind !== 'eye') continue;
+            ctx.setTransform(scale * m[0], scale * m[1], scale * m[2], scale * m[3], scale * m[4] - surface.left, scale * m[5] - surface.top);
+            glossyEye(ctx, shape.mark, shape.gloss, ink, false);
+          }
+          ctx.globalCompositeOperation = 'source-atop';
+        }
+      }
+      if (frame.light) {
+        const l = frame.light;
+        ctx.setTransform(scale, 0, 0, scale, -surface.left, -surface.top);
+        const paint = ctx.createLinearGradient(l.x1, l.y1, l.x2, l.y2);
+        for (const st of l.stops) paint.addColorStop(st.at, withAlpha(st.color, st.opacity));
+        ctx.fillStyle = paint;
+        ctx.fillRect(fit.x - 1, fit.y - 1, fit.size + 2, fit.size + 2);
+      }
+      ctx.globalCompositeOperation = 'source-over';
     }
   }
-  if (frame.light) {
-    const l = frame.light;
-    ctx.setTransform(scale, 0, 0, scale, -surface.left, -surface.top);
-    const paint = ctx.createLinearGradient(l.x1, l.y1, l.x2, l.y2);
-    for (const st of l.stops) paint.addColorStop(st.at, withAlpha(st.color, st.opacity));
-    ctx.fillStyle = paint;
-    ctx.fillRect(fit.x - 1, fit.y - 1, fit.size + 2, fit.size + 2);
+
+  if (delegateRoot && bodyScale > 0.001) {
+    let rx = 35, ry = 35, rz = 12;
+    if (surface.volume) {
+      const vol = surface.volume();
+      rx = (vol.bounds.maxX - vol.bounds.minX) / 2;
+      ry = (vol.bounds.maxY - vol.bounds.minY) / 2;
+      rz = 0;
+      for (let i = 0; i < vol.parts.length; i++) if (vol.parts[i].depth / 2 > rz) rz = vol.parts[i].depth / 2;
+    }
+    // Store the requested `finish` and current `materialEpoch` so depth-0 fallbacks cache cleanly
+    // while a restored WebGL2 context invalidates any flat fallback painted during context loss.
+    surface.painted = { material: finish, epoch: materialEpoch, fill, ink, layout, bodyScale, eyesKey, view, rx, ry, rz };
+    deferredCoats.delete(surface);
+    coatPriority.delete(surface);
+    setCanvasTransform(surface, rootCss(frame.root, size));
   }
-  ctx.globalCompositeOperation = 'source-over';
+}
+
+/**
+ * Paint one frame `size` CSS pixels wide directly into `surface.canvas` (baking `frame.root` into
+ * the bitmap so `toDataURL()` and still exports capture the full pose). A material falls back to
+ * flat where it cannot be drawn.
+ */
+export function paintCanvas(surface: CanvasSurface, frame: AvatarFrame, size: number, fill = frame.color, ink = frame.ink, material: AvatarMaterial = 'flat') {
+  paintFrame(surface, frame, size, fill, ink, material, false, '');
+}
+
+/**
+ * Live-avatar entry point: checks the retained bitmap cache from `transform` before materializing
+ * the full `AvatarFrame`. When root motion is all that moves and the 3D view/eyes/look are within
+ * sub-pixel tolerance, only `wrap.style.transform` is updated. Returns the current eye key so the
+ * caller can track blinks/morphs without recomputing it.
+ */
+export function paintLiveCanvas(
+  surface: CanvasSurface,
+  transform: LiveTransform,
+  size: number,
+  fill: string,
+  ink: string,
+  material: AvatarMaterial = 'flat',
+  frameTime = -1,
+): { eyesKey: string; reused: boolean; deferred: boolean } {
+  const eyesKey = eyesCacheKey(transform.eyes);
+  if (!surface.ctx || size <= 0) return { eyesKey, reused: false, deferred: false };
+  const finish = canvasMaterialOf(material);
+  const dpr = window.devicePixelRatio || 1;
+  const layout = `${size}|${dpr}`;
+
+  // What root motion alone cannot carry is painted anew each frame: ribbons and marks, a character's
+  // limbs, a shadow on the ground, and the flat finish's light (a material's coat brings its own).
+  const rooted = !transform.hasOverlay && !transform.posed && !(transform.lit && !(finish && surface.volume));
+  if (rooted) {
+    const prev = surface.painted;
+    if (
+      prev &&
+      prev.material === finish &&
+      (finish === null || prev.epoch === materialEpoch) &&
+      prev.fill === fill &&
+      prev.ink === ink &&
+      prev.layout === layout &&
+      Math.abs(prev.bodyScale - 1) < 1e-4 &&
+      prev.eyesKey === eyesKey
+    ) {
+      const shiftPx = viewShift(transform.view, prev.view, prev.rx, prev.ry, prev.rz) * (size / 100);
+      if (shiftPx < VIEW_EPS_CSS_PX) {
+        deferredCoats.delete(surface);
+        coatPriority.delete(surface);
+        setCanvasTransform(surface, rootCss(transform.root, size));
+        return { eyesKey, reused: true, deferred: false };
+      }
+      // Strictly cap minor idle WebGL coat refreshes to MAX_IDLE_COATS_PER_FRAME per frame,
+      // reserving the slots FIFO for the oldest deferred surfaces so none starve.
+      if (finish && frameTime >= 0 && shiftPx < COAT_STAGGER_PX) {
+        if (coatFrameTime !== frameTime) {
+          // Any surface still in coatPriority didn't claim its slot on the previous frame (e.g. went
+          // offscreen or became still); drop it so inactive surfaces can never block active ones.
+          for (const stale of coatPriority) deferredCoats.delete(stale);
+          coatFrameTime = frameTime;
+          coatFrameCount = 0;
+          coatPriority.clear();
+          for (const s of deferredCoats) {
+            if (coatPriority.size >= MAX_IDLE_COATS_PER_FRAME) break;
+            coatPriority.add(s);
+          }
+        }
+        const slotsLeft = MAX_IDLE_COATS_PER_FRAME - coatFrameCount;
+        if (slotsLeft <= 0 || (!coatPriority.has(surface) && slotsLeft <= coatPriority.size)) {
+          deferredCoats.add(surface);
+          setCanvasTransform(surface, rootCss(transform.root, size));
+          return { eyesKey, reused: true, deferred: true };
+        }
+        coatFrameCount++;
+        deferredCoats.delete(surface);
+        coatPriority.delete(surface);
+      }
+    }
   }
+
+  paintFrame(surface, transform.buildFrame(), size, fill, ink, material, rooted, eyesKey);
+  return { eyesKey, reused: false, deferred: false };
 }
 
 function withAlpha(hex: string, alpha: number): string {
